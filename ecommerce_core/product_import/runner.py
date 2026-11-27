@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import json
 import random
+import urllib.error
 from datetime import timezone
 from itertools import count
 from time import monotonic, sleep
@@ -26,6 +28,7 @@ from ecommerce_core.product_import.constants import (
 	PROGRESS_THROTTLE_SECONDS,
 	SYNC_FILTERS,
 )
+from ecommerce_core.product_import.exceptions import TransientProviderError
 from ecommerce_core.product_import.registry import ProductImportProvider, get_provider
 from ecommerce_core.utils.integration_log import create_integration_log
 
@@ -224,6 +227,10 @@ def enqueue_sync_selected(
 	)
 
 
+#: Final statuses of a bulk run that may be retried (alongside "Error").
+RETRYABLE_RESULT_STATUSES = ("Failed", "Partial Success")
+
+
 def retry_bulk_sync_job(payload: dict | None = None, request_id: str | None = None) -> None:
 	"""Retry entry for the integration log, which calls methods with payload and request_id.
 
@@ -244,10 +251,15 @@ def _retry_bulk_sync(payload: dict | None, request_id: str | None) -> None:
 		frappe.throw(_("This log has no retriable product-sync payload."))
 	provider = get_provider(payload["integration"])
 	account = _retry_account(provider, payload.get("account"))
-	if payload.get("product_ids"):
+	product_ids = payload.get("product_ids")
+	if payload.get("_previous_status") in RETRYABLE_RESULT_STATUSES and request_id:
+		failed_ids = _failed_ids_to_retry(request_id)
+		if failed_ids:
+			product_ids = failed_ids
+	if product_ids:
 		result = enqueue_sync_selected(
 			provider,
-			payload["product_ids"],
+			product_ids,
 			labels=payload.get("labels"),
 			log_name=request_id,
 			account=account,
@@ -263,7 +275,14 @@ def _retry_bulk_sync(payload: dict | None, request_id: str | None) -> None:
 		)
 
 	result = result or {}
-	if not request_id or result.get("log") == request_id:
+	if not request_id:
+		return
+	if result.get("log") == request_id:
+		if payload.get("_previous_status") in RETRYABLE_RESULT_STATUSES:
+			# The new run reports its own counts; drop the previous run's.
+			frappe.db.set_value(
+				"Ecommerce Integration Log", request_id, "response_data", "", update_modified=False
+			)
 		return
 	if result.get("status") == "Busy":
 		_update_existing_log(
@@ -274,6 +293,23 @@ def _retry_bulk_sync(payload: dict | None, request_id: str | None) -> None:
 	else:
 		# Adapter-managed bulk sync: it tracks its own run, so close out the retried log.
 		_update_existing_log(request_id, status="Success", message=_("Retried as a new product sync job."))
+
+
+def _failed_ids_to_retry(log_name: str) -> list[str]:
+	"""Failed product ids of a finished bulk run, or [] when the list is missing or truncated
+	(then the original scope is rerun; already-synced products just report skipped)."""
+	raw = frappe.db.get_value("Ecommerce Integration Log", log_name, "response_data")
+	try:
+		summary = json.loads(raw) if raw else {}
+	except ValueError:
+		return []
+	if not isinstance(summary, dict):
+		return []
+	failed_ids = summary.get("failed_ids") or []
+	failed = summary.get("failed") or 0
+	if not failed_ids or not isinstance(failed, int) or failed >= MAX_FAILED_IDS:
+		return []
+	return list(failed_ids)
 
 
 def _retry_account(provider: ProductImportProvider, account: str | None) -> str | None:
@@ -549,6 +585,9 @@ FETCH_BACKOFF_SECONDS = 2.0
 
 def _retry_delay(exc: Exception, attempt: int) -> float:
 	"""Honour Retry-After on 429s, otherwise exponential backoff with jitter."""
+	provider_retry_after = getattr(exc, "retry_after", None)
+	if isinstance(exc, TransientProviderError) and provider_retry_after is not None:
+		return min(max(float(provider_retry_after), 0.0) + random.random(), 60.0)
 	response = getattr(exc, "response", None)
 	headers = getattr(response, "headers", None) or {}
 	try:
@@ -561,6 +600,10 @@ def _retry_delay(exc: Exception, attempt: int) -> float:
 def _is_transient(exc: Exception) -> bool:
 	"""True for failures worth retrying: network trouble, 429 and 5xx. Programming and
 	validation errors (and other 4xx) are deterministic, so they surface immediately."""
+	if isinstance(exc, TransientProviderError):
+		return True
+	if isinstance(exc, urllib.error.HTTPError):
+		return exc.code == 429 or exc.code >= 500
 	status_code = getattr(getattr(exc, "response", None), "status_code", None)
 	if status_code:
 		return status_code == 429 or status_code >= 500

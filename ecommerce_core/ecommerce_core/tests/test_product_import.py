@@ -212,3 +212,105 @@ class TestRetryReusesLog(IntegrationTestCase):
 			runner.retry_bulk_sync_job(payload={"integration": "Ecommerce Core"}, request_id=log_name)
 
 		self.assertEqual(sync_all.call_args.kwargs["account"], "a.example")
+
+
+class TestTransientClassification(IntegrationTestCase):
+	def test_transient_errors(self):
+		import urllib.error
+
+		import requests
+
+		from ecommerce_core.product_import.adapter import TransientProviderError
+
+		http_503 = requests.exceptions.HTTPError(
+			response=type("R", (), {"status_code": 503, "headers": {}})()
+		)
+		url_429 = urllib.error.HTTPError("https://x", 429, "Too Many", {}, None)
+		url_500 = urllib.error.HTTPError("https://x", 500, "Server", {}, None)
+		url_404 = urllib.error.HTTPError("https://x", 404, "Nope", {}, None)
+		self.assertTrue(runner._is_transient(TransientProviderError("throttled")))
+		self.assertTrue(runner._is_transient(http_503))
+		self.assertTrue(runner._is_transient(url_429))
+		self.assertTrue(runner._is_transient(url_500))
+		self.assertFalse(runner._is_transient(url_404))
+		self.assertFalse(runner._is_transient(frappe.ValidationError("bad")))
+
+	def test_retry_after_is_used(self):
+		from ecommerce_core.product_import.exceptions import TransientProviderError
+
+		delay = runner._retry_delay(TransientProviderError("throttled", retry_after=7), 0)
+		self.assertGreaterEqual(delay, 7)
+		self.assertLess(delay, 8.01)
+		self.assertIn("throttled", str(TransientProviderError("throttled")))
+		self.assertTrue(str(TransientProviderError()))
+		# Without retry_after the normal backoff applies (>= 2s for attempt 0).
+		self.assertGreaterEqual(
+			runner._retry_delay(TransientProviderError("x"), 0), runner.FETCH_BACKOFF_SECONDS
+		)
+
+
+class TestRetryFinishedBulkLog(IntegrationTestCase):
+	"""Failed / Partial Success bulk logs retry only their failed ids."""
+
+	def _make_log(self, status, failed_ids, failed, method=None, request_data=None):
+		import json
+
+		from ecommerce_core.utils.integration_log import create_integration_log
+
+		log = create_integration_log(
+			"Ecommerce Core",
+			status=status,
+			message="done",
+			method=method or f"{runner.__name__}.retry_bulk_sync_job",
+			make_new=True,
+			request_data=request_data or {"integration": "Ecommerce Core", "product_ids": ["A", "B", "C"]},
+			response_data={"created": 2, "failed": failed, "failed_ids": failed_ids},
+		)
+		return log.name
+
+	def _retry(self, log_name):
+		from ecommerce_core.ecommerce_core.doctype.ecommerce_integration_log import (
+			ecommerce_integration_log as log_module,
+		)
+
+		provider = _stub_provider("Ecommerce Core", adapter=_EnabledAdapter())
+		with (
+			patch.object(log_module.frappe, "only_for"),
+			patch.object(log_module.frappe, "enqueue") as enqueue,
+		):
+			log_module._retry_job(log_name)
+		if not enqueue.called:
+			return None, provider
+		kwargs = enqueue.call_args.kwargs
+		with (
+			patch.object(runner, "get_provider", return_value=provider),
+			patch.object(runner, "is_sync_running", return_value=False),
+			patch.object(runner, "_acquire_lock", return_value="tok"),
+			patch.object(runner.frappe, "enqueue") as run_enqueue,
+		):
+			runner.retry_bulk_sync_job(payload=kwargs["payload"], request_id=kwargs["request_id"])
+		return run_enqueue.call_args.kwargs, provider
+
+	def test_partial_success_retries_only_failed_ids(self):
+		log_name = self._make_log("Partial Success", ["B"], 1)
+		kwargs, _provider = self._retry(log_name)
+		self.assertEqual(kwargs["product_ids"], ["B"])
+		self.assertEqual(kwargs["log_name"], log_name)
+		doc = frappe.get_doc("Ecommerce Integration Log", log_name)
+		self.assertEqual(doc.status, "Queued")
+		self.assertFalse(doc.response_data)
+
+	def test_non_bulk_partial_success_is_noop(self):
+		log_name = self._make_log("Partial Success", ["B"], 1, method="some.other.method")
+		kwargs, _provider = self._retry(log_name)
+		self.assertIsNone(kwargs)
+		self.assertEqual(
+			frappe.db.get_value("Ecommerce Integration Log", log_name, "status"), "Partial Success"
+		)
+
+	def test_failed_at_cap_reruns_full_scope(self):
+		from ecommerce_core.product_import.constants import MAX_FAILED_IDS
+
+		log_name = self._make_log("Failed", ["B"], MAX_FAILED_IDS)
+		kwargs, _provider = self._retry(log_name)
+		self.assertEqual(kwargs["product_ids"], ["A", "B", "C"])

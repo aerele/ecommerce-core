@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from abc import abstractmethod
 
+from ecommerce_core.product_import.exceptions import TransientProviderError
 from ecommerce_core.providers.base import BaseProviderAdapter
+
+__all__ = ["ProductImportAdapter", "TransientProviderError"]
 
 
 class ProductImportAdapter(BaseProviderAdapter):
@@ -20,7 +23,13 @@ class ProductImportAdapter(BaseProviderAdapter):
 
 	@abstractmethod
 	def sync_product(self, product_id: str, account: str | None = None) -> dict:
-		"""Create or update the ERPNext Item(s) for one remote product."""
+		"""Create or update the ERPNext Item(s) for one remote product.
+
+		Adapters must NOT call ``frappe.db.commit`` or ``frappe.db.rollback``, nor anything that
+		does (for example ``create_log``). The runner wraps each product in a savepoint, and a
+		commit or rollback destroys it, breaking per-product failure isolation. Raise on failure
+		instead; the runner logs the outcome and rolls back to the savepoint.
+		"""
 
 	# -- optional -----------------------------------------------------------------
 
