@@ -12,14 +12,12 @@ from frappe.utils import add_days, cint, cstr, now_datetime
 from frappe.utils.nestedset import get_descendants_of
 from pypika import Case
 
-from ecommerce_core.dashboard.queries import cache_key_for, like_pattern
+from ecommerce_core.dashboard.queries import CACHE_PREFIX, cache_key_for, like_pattern
 from ecommerce_core.dashboard.registry import Provider, Registry, call_adapter, load_registry
 
 MAX_PAGE_SIZE = 50
 MAX_MERGE_ROWS = 500
-ITEM_ROWS_TTL_SECONDS = 60
 LOG_COUNTS_TTL_SECONDS = 30
-IN_CHUNK_SIZE = 1000
 
 LOG_GROUPS = {
 	"success": ("Success",),
@@ -488,7 +486,7 @@ def _items_section(registry, integration, search, status, page, page_size, filte
 		filters = {
 			k: v for k, v in (filters or {}).items() if any(f["key"] == k for f in filter_options)
 		} or None
-		counts = _items_counts_sql(integ, provider, filters)
+		counts = _items_counts_sql(integ, provider, filters, search)
 		rows = _items_rows_sql(integ, provider, search, status, page, page_size, filters)
 		total = counts[status] if status in STOCK_ORDER else counts["all"]
 		columns = _filter_map_columns(provider, "Ecommerce Item")
@@ -501,14 +499,16 @@ def _items_section(registry, integration, search, status, page, page_size, filte
 			"filter_options": filter_options,
 		}
 
-	rows = _item_rows(registry, integration, search)
-	counts = _stock_counts(rows)
-	if status in STOCK_ORDER:
-		rows = [r for r in rows if r["stock_status"] == status]
-	start = (page - 1) * page_size
+	# All integrations: UNION the per-integration queries (each keeps its own warehouse
+	# scope) and sort/paginate the union in SQL, so no request loads the whole catalogue.
+	counts = {"all": 0, "in": 0, "low": 0, "out": 0, "na": 0}
+	for integ in integrations:
+		for key, value in _items_counts_sql(integ, registry.get(integ), None, search).items():
+			counts[key] += value
+	rows = _merged_items_rows_sql(registry, integrations, search, status, page, page_size)
 	return {
-		"rows": rows[start : start + page_size],
-		"total": len(rows),
+		"rows": rows,
+		"total": counts[status] if status in STOCK_ORDER else counts["all"],
 		"counts": counts,
 		"problems": problems,
 	}
@@ -552,9 +552,11 @@ def _logs_section(registry, integration, search, status, page, page_size, filter
 		.offset((page - 1) * page_size)
 		.run(as_dict=True)
 	)
-	labels = {p.integration: p.label for p in registry.providers}
 	for row in rows:
-		row.platform = labels.get(row.integration, row.integration or _("Unknown integration"))
+		provider = registry.get(row.integration)
+		if provider:
+			row.integration = provider.integration
+		row.platform = provider.label if provider else (row.integration or _("Unknown integration"))
 		row.details = [
 			{"key": c["key"], "label": c["label"], "value": row.get(c["key"])}
 			for c in columns
@@ -575,7 +577,13 @@ def _integrations_in_scope(registry: Registry, integration: str | None) -> list[
 	if (cached := getattr(frappe.local, "ecommerce_scope_integrations", None)) is not None:
 		return cached
 	mapped = frappe.get_all("Ecommerce Item", fields=["integration"], distinct=True, pluck="integration")
-	scope = sorted({*(p.integration for p in registry.providers), *(m for m in mapped if m)})
+	# One entry per integration even when the registered name and the stored Module
+	# Def name differ in case; the registered spelling wins so its provider is used.
+	names = {p.integration.casefold(): p.integration for p in registry.providers}
+	for name in mapped:
+		if name:
+			names.setdefault(name.casefold(), name)
+	scope = sorted(names.values())
 	frappe.local.ecommerce_scope_integrations = scope
 	return scope
 
@@ -730,13 +738,17 @@ def _items_base(integration: str, provider, search: str | None, filters: dict[st
 	return query, bin_agg, reorder_agg, item
 
 
-def _items_counts_sql(integration: str, provider, filters: dict[str, str] | None = None) -> dict:
-	"""Stock-status counts for one integration; cached as compact totals only."""
-	digest = hashlib.md5(json.dumps(filters or {}, sort_keys=True).encode()).hexdigest()[:8]
-	cache_key = f"ecommerce_core:dashboard_item_counts:{integration}:{digest}"
+def _items_counts_sql(
+	integration: str, provider, filters: dict[str, str] | None = None, search: str | None = None
+) -> dict:
+	"""Stock-status counts for one integration (and search); cached as compact totals only."""
+	scope = {"filters": filters or {}, "search": (search or "").strip().lower()}
+	digest = hashlib.md5(json.dumps(scope, sort_keys=True).encode()).hexdigest()[:8]
+	# Under CACHE_PREFIX so invalidate_dashboard_cache() drops it after a sync.
+	cache_key = f"{CACHE_PREFIX}item_counts:{integration}:{digest}"
 	if (counts := frappe.cache.get_value(cache_key)) is not None:
 		return counts
-	query, bin_agg, reorder_agg, item = _items_base(integration, provider, None, filters)
+	query, bin_agg, reorder_agg, item = _items_base(integration, provider, search, filters)
 	status_expr = _items_status_expr(bin_agg, reorder_agg, item)
 	by_status = dict(query.select(status_expr.as_("status"), Count("*")).groupby(status_expr).run())
 	counts = {"all": sum(by_status.values())}
@@ -805,143 +817,75 @@ def _items_rows_sql(
 	]
 
 
-def _item_rows(registry: Registry, integration: str | None, search: str | None) -> list[dict]:
-	"""Short-lived cached wrapper: summary tiles and the items table share one computation."""
-	key = cache_key_for("items", integration, search)
-	rows = frappe.cache.get_value(key)
-	if rows is None:
-		rows = _build_item_rows(registry, integration, search)
-		frappe.cache.set_value(key, rows, expires_in_sec=ITEM_ROWS_TTL_SECONDS)
-	return rows
-
-
-def _build_item_rows(registry: Registry, integration: str | None, search: str | None) -> list[dict]:
-	"""Every mapped sellable item in scope with its stock in the connector's warehouses."""
-	ecom_item = DocType("Ecommerce Item")
-	item = DocType("Item")
-	rows = []
-
-	for integ in _integrations_in_scope(registry, integration):
-		provider = registry.get(integ)
-		query = (
-			frappe.qb.from_(ecom_item)
-			.left_join(item)
-			.on(item.name == ecom_item.erpnext_item_code)
-			.select(
-				ecom_item.name,
-				ecom_item.integration,
-				ecom_item.erpnext_item_code.as_("item_code"),
-				ecom_item.integration_item_code,
-				ecom_item.sku,
-				ecom_item.inventory_synced_on,
+def _merged_items_rows_sql(
+	registry: Registry, integrations: list[str], search, status, page, page_size
+) -> list[dict]:
+	"""One page of item rows across integrations: a UNION ALL of per-integration
+	queries (each scoped to its own warehouses), sorted and paginated in SQL."""
+	if not integrations:
+		return []
+	ecom = DocType("Ecommerce Item")
+	branches = []
+	for integ in integrations:
+		query, bin_agg, reorder_agg, item = _items_base(integ, registry.get(integ), search)
+		status_expr = _items_status_expr(bin_agg, reorder_agg, item)
+		if status in STOCK_ORDER:
+			query = query.where(status_expr == status)
+		branches.append(
+			query.select(
+				ecom.integration,
+				ecom.name,
+				ecom.erpnext_item_code.as_("item_code"),
+				ecom.integration_item_code,
+				ecom.sku,
+				ecom.inventory_synced_on,
 				item.item_name,
 				item.is_stock_item,
+				IfNull(bin_agg.actual, 0).as_("actual"),
+				IfNull(bin_agg.reserved, 0).as_("reserved"),
+				(IfNull(bin_agg.actual, 0) - IfNull(bin_agg.reserved, 0)).as_("available"),
+				IfNull(reorder_agg.level, 0).as_("reorder_level"),
+				status_expr.as_("stock_status"),
+				_items_order_expr(status_expr).as_("stock_rank"),
 			)
-			.where((ecom_item.integration == integ) & (ecom_item.has_variants == 0))
 		)
-		if search:
-			like = like_pattern(search)
-			query = query.where(
-				ecom_item.erpnext_item_code.like(like)
-				| item.item_name.like(like)
-				| ecom_item.sku.like(like)
-				| ecom_item.integration_item_code.like(like)
-			)
-		items = query.run(as_dict=True)
-		if not items:
-			continue
 
-		warehouses = _warehouses(provider)
-		item_codes = list({r.item_code for r in items if r.item_code})
-		stock = _stock_levels(item_codes, warehouses)
-		reorder = _reorder_levels(item_codes, warehouses)
+	union = branches[0]
+	for branch in branches[1:]:
+		union = union.union_all(branch)
+	rows = (
+		frappe.qb.from_(union)
+		.select("*")
+		.orderby(union.stock_rank, union.available, union.item_code, union.integration)
+		.limit(page_size)
+		.offset((page - 1) * page_size)
+		.run(as_dict=True)
+	)
+
+	result = []
+	for r in rows:
+		# Rows carry the stored Module Def spelling; report the registered one, which
+		# the page matches provider tabs and colours against.
+		provider = registry.get(r.integration)
 		can_push = bool(provider and provider.enabled and provider.adapter.implements("push_inventory"))
-
-		for r in items:
-			actual, reserved = stock.get(r.item_code, (0, 0))
-			available = actual - reserved
-			level = reorder.get(r.item_code, 0)
-			if not r.is_stock_item:
-				stock_status = "na"
-			elif available <= 0:
-				stock_status = "out"
-			elif level and available <= level:
-				stock_status = "low"
-			else:
-				stock_status = "in"
-
-			rows.append(
-				{
-					"name": r.name,
-					"integration": integ,
-					"platform": provider.label if provider else integ,
-					"item_code": r.item_code,
-					"item_name": r.item_name,
-					"sku": r.sku or r.integration_item_code,
-					"actual": actual,
-					"reserved": reserved,
-					"available": available,
-					"reorder_level": level,
-					"stock_status": stock_status,
-					"inventory_synced_on": r.inventory_synced_on,
-					"can_push": can_push and bool(r.is_stock_item),
-				}
-			)
-
-	rows.sort(key=lambda r: (STOCK_ORDER[r["stock_status"]], r["available"], r["item_code"] or ""))
-	return rows
-
-
-def _stock_levels(item_codes: list[str], warehouses: list[str] | None) -> dict[str, tuple[float, float]]:
-	"""Actual and reserved quantity per item code, summed across the given warehouses."""
-	if not item_codes:
-		return {}
-	bin_ = DocType("Bin")
-	levels: dict[str, tuple[float, float]] = {}
-	for chunk in _chunks(item_codes):
-		query = (
-			frappe.qb.from_(bin_)
-			.select(bin_.item_code, Sum(bin_.actual_qty), Sum(bin_.reserved_qty))
-			.where(bin_.item_code.isin(chunk))
-			.groupby(bin_.item_code)
+		result.append(
+			{
+				"name": r.name,
+				"integration": provider.integration if provider else r.integration,
+				"platform": provider.label if provider else r.integration,
+				"item_code": r.item_code,
+				"item_name": r.item_name,
+				"sku": r.sku or r.integration_item_code,
+				"actual": r.actual or 0,
+				"reserved": r.reserved or 0,
+				"available": r.available or 0,
+				"reorder_level": r.reorder_level or 0,
+				"stock_status": r.stock_status,
+				"inventory_synced_on": r.inventory_synced_on,
+				"can_push": can_push and bool(r.is_stock_item),
+			}
 		)
-		if warehouses:
-			query = query.where(bin_.warehouse.isin(warehouses))
-		levels.update({code: (actual or 0, reserved or 0) for code, actual, reserved in query.run()})
-	return levels
-
-
-def _reorder_levels(item_codes: list[str], warehouses: list[str] | None) -> dict[str, float]:
-	"""Summed Item Reorder thresholds per item; 0 for items without a reorder level."""
-	if not item_codes:
-		return {}
-	reorder = DocType("Item Reorder")
-	levels: dict[str, float] = {}
-	for chunk in _chunks(item_codes):
-		query = (
-			frappe.qb.from_(reorder)
-			.select(reorder.parent, Sum(reorder.warehouse_reorder_level))
-			.where((reorder.parenttype == "Item") & reorder.parent.isin(chunk))
-			.groupby(reorder.parent)
-		)
-		if warehouses:
-			query = query.where(reorder.warehouse.isin(warehouses))
-		levels.update({code: level or 0 for code, level in query.run()})
-	return levels
-
-
-def _chunks(values: list[str]):
-	"""Yield fixed-size slices so IN clauses stay under the query length limits."""
-	for i in range(0, len(values), IN_CHUNK_SIZE):
-		yield values[i : i + IN_CHUNK_SIZE]
-
-
-def _stock_counts(rows: list[dict]) -> dict[str, int]:
-	"""Row counts per stock status for the summary tiles; "all" is the unfiltered total."""
-	counts = {"all": len(rows), "in": 0, "low": 0, "out": 0, "na": 0}
-	for row in rows:
-		counts[row["stock_status"]] += 1
-	return counts
+	return result
 
 
 # ----- helpers -----

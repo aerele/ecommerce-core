@@ -3,10 +3,14 @@
 
 """Tests for the shared Ecommerce Dashboard API and query helpers."""
 
+from unittest.mock import patch
+
 import frappe
 from frappe.tests import IntegrationTestCase
 
 from ecommerce_core.dashboard import api, queries
+from ecommerce_core.dashboard.adapter import DashboardAdapter
+from ecommerce_core.dashboard.registry import Provider, Registry
 
 
 class TestDashboardQueries(IntegrationTestCase):
@@ -177,3 +181,233 @@ class TestDashboardAPI(IntegrationTestCase):
 			[key["key"] for key in api._common_order_columns(declared, ["unicommerce", "shopify"])],
 			["channel"],
 		)
+
+
+MAPPED_WH = "_Test Dashboard Mapped WH"
+OTHER_WH = "_Test Dashboard Other WH"
+
+
+class _StockAdapter(DashboardAdapter):
+	"""Connector stub whose warehouse configuration each test controls."""
+
+	def __init__(self, warehouses=None, broken=False):
+		self.warehouses = warehouses or []
+		self.broken = broken
+		self.pushed = []
+
+	def is_enabled(self):
+		return True
+
+	def get_erpnext_warehouses(self):
+		if self.broken:
+			raise frappe.ValidationError("settings unreadable")
+		return self.warehouses
+
+	def push_inventory(self, ecommerce_items):
+		self.pushed.extend(ecommerce_items)
+		return "queued"
+
+
+class TestDashboardItems(IntegrationTestCase):
+	"""Items widget: warehouse scoping, push guard and SQL-side pagination."""
+
+	def _provider(self, label, **adapter_kwargs) -> Provider:
+		provider = Provider(
+			integration=f"_dash_{frappe.generate_hash(length=8)}", label=label, settings_doctype=None
+		)
+		provider.adapter = _StockAdapter(**adapter_kwargs)
+		provider.enabled = True
+		return provider
+
+	def _mapped_item(self, integration: str, stock: dict[str, float]) -> str:
+		"""Insert an Item, its Ecommerce Item mapping and Bins; returns the Ecommerce Item name.
+
+		Rows go in with db_insert so the test needs no Company, accounts or real
+		Module Def for the made-up integration; only the dashboard queries read them.
+		"""
+		item_code = f"_DASH-{frappe.generate_hash(length=10)}"
+		frappe.get_doc(
+			doctype="Item",
+			name=item_code,
+			item_code=item_code,
+			item_name=item_code,
+			item_group="All Item Groups",
+			stock_uom="Nos",
+			is_stock_item=1,
+		).db_insert()
+		for warehouse, qty in stock.items():
+			frappe.get_doc(
+				doctype="Bin",
+				name=frappe.generate_hash(length=10),
+				item_code=item_code,
+				warehouse=warehouse,
+				actual_qty=qty,
+				reserved_qty=0,
+			).db_insert()
+		ecommerce_item = frappe.get_doc(
+			doctype="Ecommerce Item",
+			name=frappe.generate_hash(length=10),
+			integration=integration,
+			erpnext_item_code=item_code,
+			integration_item_code=item_code,
+			has_variants=0,
+		)
+		ecommerce_item.db_insert()
+		return ecommerce_item.name
+
+	def _items_page(self, registry, integration, page, page_size=5, status=None):
+		scope = [integration] if integration else [p.integration for p in registry.providers]
+		# Keep the combined view to this test's integrations, not every mapping on the site.
+		with patch.object(api, "_integrations_in_scope", return_value=scope):
+			return api._items_section(registry, integration, None, status, page, page_size)
+
+	def test_broken_warehouse_config_shows_no_stock_and_blocks_push(self):
+		for case, kwargs in (
+			("no warehouses configured", {"warehouses": []}),
+			("settings cannot be read", {"broken": True}),
+		):
+			with self.subTest(case):
+				provider = self._provider("BrokenCo", **kwargs)
+				registry = Registry(providers=[provider])
+				# The item has stock, just not in any warehouse this connector owns.
+				name = self._mapped_item(provider.integration, {MAPPED_WH: 50, OTHER_WH: 70})
+
+				self.assertEqual(api._warehouses(provider), [])
+				problems = api._warehouse_problems(registry, provider.integration)
+				self.assertTrue(any("BrokenCo" in p for p in problems), problems)
+
+				for integration in (provider.integration, None):
+					data = self._items_page(registry, integration, page=1)
+					self.assertTrue(any("BrokenCo" in p for p in data["problems"]))
+					row = next(r for r in data["rows"] if r["name"] == name)
+					# Never the company-wide 120 presented as the connector's stock.
+					self.assertEqual((row["actual"], row["available"]), (0, 0))
+					self.assertEqual(row["stock_status"], "out")
+
+				with patch.object(api, "load_registry", return_value=registry):
+					with self.assertRaises(frappe.ValidationError):
+						api.push_stock(name)
+				self.assertEqual(provider.adapter.pushed, [])
+
+	def test_configured_warehouses_scope_stock_and_allow_push(self):
+		provider = self._provider("GoodCo", warehouses=[MAPPED_WH])
+		registry = Registry(providers=[provider])
+		name = self._mapped_item(provider.integration, {MAPPED_WH: 50, OTHER_WH: 70})
+
+		self.assertEqual(api._warehouse_problems(registry, provider.integration), [])
+		for integration in (provider.integration, None):
+			row = next(
+				r for r in self._items_page(registry, integration, page=1)["rows"] if r["name"] == name
+			)
+			# Only the mapped warehouse counts, not the other one.
+			self.assertEqual(row["actual"], 50)
+			self.assertEqual(row["stock_status"], "in")
+
+		with patch.object(api, "load_registry", return_value=registry):
+			self.assertEqual(api.push_stock(name), "queued")
+		self.assertEqual(provider.adapter.pushed, [name])
+
+	def test_item_counts_refresh_after_cache_invalidation(self):
+		provider = self._provider("CacheCo", warehouses=[MAPPED_WH])
+		self._mapped_item(provider.integration, {MAPPED_WH: 5})
+		self.assertEqual(api._items_counts_sql(provider.integration, provider)["all"], 1)
+
+		# A sync maps another item; the cached count is stale until the cache is invalidated.
+		self._mapped_item(provider.integration, {MAPPED_WH: 0})
+		self.assertEqual(api._items_counts_sql(provider.integration, provider)["all"], 1)
+
+		queries.invalidate_dashboard_cache()
+		counts = api._items_counts_sql(provider.integration, provider)
+		self.assertEqual((counts["all"], counts["in"], counts["out"]), (2, 1, 1))
+
+	def test_registered_name_matches_stored_module_def_spelling(self):
+		# Connectors may register "shopify" while Link fields store the Module Def's "Shopify".
+		provider = self._provider("CaseCo", warehouses=[MAPPED_WH])
+		stored = provider.integration.upper()
+		registry = Registry(providers=[provider])
+		name = self._mapped_item(stored, {MAPPED_WH: 5, OTHER_WH: 70})
+
+		self.assertIs(registry.get(stored), provider)
+		with patch.object(frappe, "get_all", return_value=[stored]):
+			frappe.local.ecommerce_scope_integrations = None
+			try:
+				scope = api._integrations_in_scope(registry, None)
+			finally:
+				frappe.local.ecommerce_scope_integrations = None
+		self.assertEqual(scope, [provider.integration])  # one entry, not two
+
+		data = self._items_page(registry, None, page=1)
+		rows = [r for r in data["rows"] if r["name"] == name]
+		self.assertEqual(len(rows), 1)  # listed once
+		row = rows[0]
+		# Resolved to the registered provider: its warehouses, label and push support.
+		self.assertEqual((row["integration"], row["platform"]), (provider.integration, "CaseCo"))
+		self.assertEqual(row["actual"], 5)
+		self.assertTrue(row["can_push"])
+		with patch.object(api, "load_registry", return_value=registry):
+			self.assertEqual(api.push_stock(name), "queued")
+
+	def _paging_registry(self):
+		alpha = self._provider("Alpha", warehouses=[MAPPED_WH])
+		beta = self._provider("Beta", warehouses=[MAPPED_WH])
+		# A mix of out-of-stock and in-stock items so the status ordering is exercised.
+		for qty in (0, 5, 0, 12, 3, 0, 8):
+			self._mapped_item(alpha.integration, {MAPPED_WH: qty})
+		for qty in (4, 0, 9, 0, 1, 7):
+			self._mapped_item(beta.integration, {MAPPED_WH: qty})
+		return Registry(providers=[alpha, beta]), alpha
+
+	def _collect_pages(self, registry, integration, page_size, status=None):
+		"""Walk every page, asserting no item-row query returns more rows than one page holds."""
+		original_sql = frappe.db.sql
+		largest = [0]
+
+		def spy(query, *args, **kwargs):
+			result = original_sql(query, *args, **kwargs)
+			text = str(query)
+			# Item-row queries only: status counts are compact GROUP BY totals, and
+			# framework queries (meta, settings) are not the dashboard's concern.
+			if "`tabEcommerce Item`" in text and "COUNT(" not in text.upper():
+				largest.append(len(result))
+			return result
+
+		rows, page = [], 1
+		with patch.object(frappe.db, "sql", side_effect=spy):
+			while True:
+				data = self._items_page(registry, integration, page, page_size, status)
+				self.assertLessEqual(len(data["rows"]), page_size)
+				rows += data["rows"]
+				if not data["rows"] or page * page_size >= data["total"]:
+					break
+				page += 1
+		# Loading the catalogue and slicing in Python would show up as one big result.
+		self.assertLessEqual(max(largest), page_size)
+		return rows, data["total"]
+
+	def _sort_key(self, row):
+		return (api.STOCK_ORDER[row["stock_status"]], row["available"], row["item_code"], row["integration"])
+
+	def test_single_integration_pages_in_sql(self):
+		registry, alpha = self._paging_registry()
+		rows, total = self._collect_pages(registry, alpha.integration, page_size=3)
+
+		self.assertEqual(total, 7)
+		self.assertEqual(len({r["name"] for r in rows}), 7)  # every item once, no overlap
+		self.assertEqual({r["integration"] for r in rows}, {alpha.integration})
+		self.assertEqual(rows, sorted(rows, key=self._sort_key))
+
+	def test_combined_view_pages_in_sql_across_integrations(self):
+		registry, _alpha = self._paging_registry()
+		rows, total = self._collect_pages(registry, None, page_size=4)
+
+		self.assertEqual(total, 13)
+		self.assertEqual(len({r["name"] for r in rows}), 13)
+		self.assertEqual(len({r["integration"] for r in rows}), 2)
+		self.assertEqual(rows, sorted(rows, key=self._sort_key))
+		self.assertEqual({r["platform"] for r in rows}, {"Alpha", "Beta"})
+
+		# A status filter narrows both the rows and the total in the combined view.
+		out_rows, out_total = self._collect_pages(registry, None, page_size=2, status="out")
+		self.assertEqual(out_total, 5)
+		self.assertEqual(len(out_rows), 5)
+		self.assertTrue(all(r["stock_status"] == "out" for r in out_rows))

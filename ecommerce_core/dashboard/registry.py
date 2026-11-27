@@ -39,8 +39,16 @@ class Registry:
 	problems: list[str] = field(default_factory=list)
 
 	def get(self, integration: str | None) -> Provider | None:
-		"""Look up a provider by integration name; None when unknown."""
-		return next((p for p in self.providers if p.integration == integration), None)
+		"""Look up a provider by integration name; None when unknown.
+
+		Integration names are Module Def names, which the database compares
+		case-insensitively: a connector may register "shopify" while Link fields
+		store the Module Def's own spelling "Shopify". Match the same way here.
+		"""
+		if not integration:
+			return None
+		key = integration.casefold()
+		return next((p for p in self.providers if p.integration.casefold() == key), None)
 
 	def scoped(self, integration: str | None) -> list[Provider]:
 		"""All providers for the combined view, or just the selected one."""

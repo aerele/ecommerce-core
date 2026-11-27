@@ -139,11 +139,6 @@ def count_sales_orders(
 	return query.select(Count("*")).run()[0][0]
 
 
-def invoices_for_orders(id_field: str, order_ids: list[str]) -> dict[str, str]:
-	"""Map provider order ID -> latest non-return, non-cancelled Sales Invoice."""
-	return {order_id: row["name"] for order_id, row in _latest_invoices(id_field, order_ids).items()}
-
-
 def _latest_invoices(id_field: str, order_ids: list[str], extra_fields=()) -> dict[str, dict]:
 	"""Latest non-return, non-cancelled Sales Invoice per provider order ID."""
 	if not order_ids or not _has_field("Sales Invoice", id_field):
