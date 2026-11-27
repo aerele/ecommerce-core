@@ -3,7 +3,12 @@
 
 frappe.ui.form.on("Ecommerce Integration Log", {
 	refresh: function (frm) {
-		if (frm.doc.request_data && frm.doc.status == "Error") {
+		const bulk_method = "ecommerce_core.product_import.runner.retry_bulk_sync_job";
+		const retriable =
+			frm.doc.status == "Error" ||
+			(["Failed", "Partial Success"].includes(frm.doc.status) &&
+				frm.doc.method == bulk_method);
+		if (frm.doc.request_data && retriable) {
 			frm.add_custom_button(__("Retry"), function () {
 				frappe.call({
 					method: "ecommerce_core.ecommerce_core.doctype.ecommerce_integration_log.ecommerce_integration_log.resync",

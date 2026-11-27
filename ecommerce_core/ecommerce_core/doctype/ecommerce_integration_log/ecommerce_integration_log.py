@@ -11,6 +11,9 @@ from frappe.query_builder.functions import Now
 from frappe.utils import strip_html
 from frappe.utils.data import cstr
 
+#: Bulk product sync retry entry; its Failed / Partial Success logs are retriable too.
+BULK_RETRY_METHOD = "ecommerce_core.product_import.runner.retry_bulk_sync_job"
+
 
 class EcommerceIntegrationLog(Document):
 	def validate(self):
@@ -78,6 +81,10 @@ def create_log(
 
 	frappe.db.commit()
 
+	from ecommerce_core.dashboard.queries import invalidate_dashboard_cache
+
+	invalidate_dashboard_cache()
+
 	return log
 
 
@@ -90,8 +97,8 @@ def _get_message(exception):
 		return _("Something went wrong while syncing")
 
 
-@frappe.whitelist()
-def resync(method, name, request_data):
+@frappe.whitelist(methods=["POST"])
+def resync(method: str | None = None, name: str = "", request_data: str | None = None):
 	_retry_job(name)
 
 
@@ -100,7 +107,10 @@ def _retry_job(job: str):
 
 	try:
 		doc = frappe.get_doc("Ecommerce Integration Log", job)
-		if doc.status != "Error":
+		previous_status = doc.status
+		if previous_status != "Error" and not (
+			previous_status in ("Failed", "Partial Success") and doc.method == BULK_RETRY_METHOD
+		):
 			return
 
 		installed_apps = set(frappe.get_installed_apps())
@@ -123,6 +133,9 @@ def _retry_job(job: str):
 		doc.db_set("traceback", "", update_modified=False)
 
 		payload = json.loads(doc.request_data) if doc.request_data else {}
+		if previous_status != "Error" and isinstance(payload, dict):
+			# Tells the bulk retry that the log holds a finished run's failed_ids.
+			payload["_previous_status"] = previous_status
 
 		frappe.enqueue(
 			method=method,
@@ -169,8 +182,8 @@ def _resolve_retry_method(method: str | None, installed_apps: set[str] | None = 
 	return method
 
 
-@frappe.whitelist()
-def bulk_retry(names):
+@frappe.whitelist(methods=["POST"])
+def bulk_retry(names: str | list):
 	if isinstance(names, str):
 		names = json.loads(names)
 	for name in names:
