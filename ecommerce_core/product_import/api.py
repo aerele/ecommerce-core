@@ -268,64 +268,72 @@ def _filtered_provider_page(
 	sync_filter: str,
 	account: str | None = None,
 ) -> dict:
-	"""Collect 'limit' rows matching 'sync_filter' across adapter pages."""
-	adapter_cursor, skip = _decode_envelope(cursor)
+	"""Collect 'limit' rows matching 'sync_filter', resuming after the last product shown."""
+	adapter_cursor, after_id = _decode_envelope(cursor)
 	collected: list[dict] = []
-	total = None
 	next_cursor = None
 	for _scan_page in range(FILTER_SCAN_PAGE_LIMIT):
 		page = _fetch_provider_page(provider, BULK_PAGE_SIZE, adapter_cursor, search, account)
-		if total is None:
-			total = page.get("total")
+		products = page.get("products") or []
+		if after_id is not None:
+			products = _products_after(products, after_id)
+			after_id = None
 
 		matches = [
 			p
 			for p in status.attach_sync_status(
-				provider.integration, page.get("products") or [], provider.account_filter(account)
+				provider.integration, products, provider.account_filter(account)
 			)
 			if p.get("sync_state") == sync_filter
 		]
-		available = matches[skip:]
-		take = available[: limit - len(collected)]
+		take = matches[: limit - len(collected)]
 		collected.extend(take)
 
 		if len(collected) >= limit:
-			remaining_on_page = len(available) - len(take)
-			if remaining_on_page > 0:
+			if len(matches) > len(take):
 				# Page still has matches: resume on this very page.
-				next_cursor = _encode_envelope(adapter_cursor, skip + len(take))
+				next_cursor = _encode_envelope(adapter_cursor, take[-1].get("id"))
 			else:
-				next_cursor = _encode_envelope(page.get("next_cursor"), 0)
+				next_cursor = _encode_envelope(page.get("next_cursor"))
 			break
 
 		adapter_cursor = page.get("next_cursor")
-		skip = 0
 		if not adapter_cursor:
 			break
 	else:
 		# Scan cap reached: continue scanning from the next unconsumed page.
-		next_cursor = _encode_envelope(adapter_cursor, 0)
+		next_cursor = _encode_envelope(adapter_cursor)
 
 	return {"products": collected, "total": None, "next_cursor": next_cursor, "limit": limit}
 
 
-def _encode_envelope(adapter_cursor: str | None, skip: int) -> str | None:
-	"""Wrap an adapter cursor plus rows-to-skip as an ``e:`` token; None ends pagination."""
-	if not adapter_cursor and skip <= 0:
+def _products_after(products: list, after_id: str) -> list:
+	"""Products after 'after_id'; the whole page if it is gone."""
+	for index, product in enumerate(products):
+		product_id = product.get("id") if isinstance(product, dict) else product
+		if cstr(product_id) == cstr(after_id):
+			return products[index + 1 :]
+	return products
+
+
+def _encode_envelope(adapter_cursor: str | None, after_id: str | None = None) -> str | None:
+	"""Wrap an adapter cursor and last product id as an ``e:`` token."""
+	if not adapter_cursor and after_id in (None, ""):
 		return None
-	payload = json.dumps({"c": adapter_cursor, "s": skip}, separators=(",", ":"))
+	payload = json.dumps({"c": adapter_cursor, "a": after_id}, separators=(",", ":"))
 	return "e:" + base64.b64encode(payload.encode()).decode()
 
 
-def _decode_envelope(cursor: str | None) -> tuple[str | None, int]:
-	"""Decode an ``e:`` cursor into (adapter cursor, skip); plain cursors pass through with skip 0."""
+def _decode_envelope(cursor: str | None) -> tuple[str | None, str | None]:
+	"""Decode an ``e:`` cursor into (adapter cursor, last product id)."""
 	if not cursor or not str(cursor).startswith("e:"):
-		return cursor, 0
+		return cursor, None
 	try:
 		data = json.loads(base64.b64decode(str(cursor)[2:]))
-		return data.get("c"), max(int(data.get("s") or 0), 0)
+		after_id = data.get("a")
+		return data.get("c"), None if after_id in (None, "") else cstr(after_id)
 	except Exception:
-		return None, 0
+		return None, None
 
 
 @frappe.whitelist(methods=["GET"])

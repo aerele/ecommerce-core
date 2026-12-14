@@ -565,6 +565,7 @@ const LOG_STATUS_THEMES = {
 	Success: "green",
 	Error: "red",
 	Failure: "red",
+	Failed: "red",
 	"Partial Success": "amber",
 	Queued: "blue",
 };

@@ -190,10 +190,12 @@ OTHER_WH = "_Test Dashboard Other WH"
 class _StockAdapter(DashboardAdapter):
 	"""Connector stub whose warehouse configuration each test controls."""
 
-	def __init__(self, warehouses=None, broken=False):
+	def __init__(self, warehouses=None, broken=False, field_map=None):
 		self.warehouses = warehouses or []
 		self.broken = broken
+		self.field_map = field_map or {}
 		self.pushed = []
+		self.order_filter_calls = 0
 
 	def is_enabled(self):
 		return True
@@ -207,6 +209,13 @@ class _StockAdapter(DashboardAdapter):
 		self.pushed.extend(ecommerce_items)
 		return "queued"
 
+	def get_filter_field_map(self):
+		return self.field_map
+
+	def get_order_filter_options(self):
+		self.order_filter_calls += 1
+		return [{"key": key, "label": key.title(), "options": []} for key in self.field_map]
+
 
 class TestDashboardItems(IntegrationTestCase):
 	"""Items widget: warehouse scoping, push guard and SQL-side pagination."""
@@ -219,7 +228,7 @@ class TestDashboardItems(IntegrationTestCase):
 		provider.enabled = True
 		return provider
 
-	def _mapped_item(self, integration: str, stock: dict[str, float]) -> str:
+	def _mapped_item(self, integration: str, stock: dict[str, float], sku: str | None = None) -> str:
 		"""Insert an Item, its Ecommerce Item mapping and Bins; returns the Ecommerce Item name.
 
 		Rows go in with db_insert so the test needs no Company, accounts or real
@@ -250,6 +259,7 @@ class TestDashboardItems(IntegrationTestCase):
 			integration=integration,
 			erpnext_item_code=item_code,
 			integration_item_code=item_code,
+			sku=sku,
 			has_variants=0,
 		)
 		ecommerce_item.db_insert()
@@ -346,6 +356,92 @@ class TestDashboardItems(IntegrationTestCase):
 		self.assertTrue(row["can_push"])
 		with patch.object(api, "load_registry", return_value=registry):
 			self.assertEqual(api.push_stock(name), "queued")
+
+	def test_item_filter_options_are_distinct_in_sql(self):
+		provider = self._provider("SkuCo", field_map={"sku_key": {"Ecommerce Item": "sku"}})
+		for sku in ("B", "A", "B", "A", "B"):
+			self._mapped_item(provider.integration, {MAPPED_WH: 1}, sku=sku)
+
+		original_sql = frappe.db.sql
+		item_rows = []
+
+		def spy(query, *args, **kwargs):
+			result = original_sql(query, *args, **kwargs)
+			if "`tabEcommerce Item`" in str(query):
+				item_rows.append(len(result))
+			return result
+
+		with patch.object(frappe.db, "sql", side_effect=spy):
+			options = api._item_filter_options(provider.integration, provider)
+
+		self.assertEqual(
+			options, [{"key": "sku_key", "label": "Sku_Key", "options": [("A", "A"), ("B", "B")]}]
+		)
+		self.assertEqual(max(item_rows), 2)
+
+	def test_item_filter_options_skip_label_lookup_without_values(self):
+		provider = self._provider("EmptyCo", field_map={"sku_key": {"Ecommerce Item": "sku"}})
+		self.assertEqual(api._item_filter_options(provider.integration, provider), [])
+		self.assertEqual(provider.adapter.order_filter_calls, 0)
+
+	def test_summary_tile_filters_use_the_field_map_without_queries(self):
+		provider = self._provider("ShopCo", field_map={"shop": {"Ecommerce Item": "sku"}})
+		registry = Registry(providers=[provider])
+
+		self.assertEqual(
+			api._summary_tile_filters(registry, provider.integration, '{"shop": "a", "other": "x"}'),
+			{"shop": "a"},
+		)
+		self.assertEqual(provider.adapter.order_filter_calls, 0)
+
+	def test_summary_filters_skip_connectors_without_a_field_map(self):
+		# Like Unicommerce: order filters, no field map.
+		class OrdersOnly(_StockAdapter):
+			def get_order_filter_options(self):
+				self.order_filter_calls += 1
+				return [{"key": "channel", "label": "Channel", "options": [("WEB", "WEB")]}]
+
+			def get_pending_summary(self):
+				return [{"currency": "INR", "amount": 100, "count": 1}]
+
+		provider = self._provider("OrdersCo")
+		provider.adapter = OrdersOnly()
+		registry = Registry(providers=[provider])
+
+		self.assertIsNone(api._summary_tile_filters(registry, provider.integration, '{"channel": "WEB"}'))
+		with patch.object(api, "load_registry", return_value=registry):
+			summary = api.get_summary(provider.integration, '{"channel": "WEB"}')
+		self.assertFalse([p for p in summary["problems"] if "get_pending_summary" in p], summary["problems"])
+		self.assertEqual(summary["tiles"]["pending"], [{"currency": "INR", "amount": 100, "count": 1}])
+
+	def test_failed_bulk_sync_logs_count_as_failed(self):
+		integration = f"_dash_{frappe.generate_hash(length=8)}"
+		for status in ("Failed", "Error", "Success"):
+			frappe.get_doc(
+				doctype="Ecommerce Integration Log",
+				name=frappe.generate_hash(length=10),
+				integration=integration,
+				status=status,
+			).db_insert()
+		registry = Registry(providers=[])
+
+		data = api._logs_section(registry, integration, None, "failed", 1, 10)
+		self.assertEqual(data["counts"]["failed"], 2)
+		self.assertEqual(sorted(r.status for r in data["rows"]), ["Error", "Failed"])
+
+	def test_writing_an_integration_log_does_not_scan_the_cache(self):
+		from ecommerce_core.ecommerce_core.doctype.ecommerce_integration_log import (
+			ecommerce_integration_log as log_module,
+		)
+
+		with (
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.cache, "delete_keys") as delete_keys,
+			patch.object(queries, "invalidate_dashboard_cache") as invalidate,
+		):
+			log_module.create_log("Ecommerce Core", status="Success", message="test", make_new=True)
+		invalidate.assert_not_called()
+		delete_keys.assert_not_called()
 
 	def _paging_registry(self):
 		alpha = self._provider("Alpha", warehouses=[MAPPED_WH])

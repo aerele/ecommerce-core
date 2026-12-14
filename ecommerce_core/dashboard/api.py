@@ -21,7 +21,7 @@ LOG_COUNTS_TTL_SECONDS = 30
 
 LOG_GROUPS = {
 	"success": ("Success",),
-	"failed": ("Error", "Failure"),
+	"failed": ("Error", "Failure", "Failed"),
 	"partial": ("Partial Success",),
 	"queued": ("Queued",),
 }
@@ -333,42 +333,38 @@ def _item_filter_options(integ: str, provider) -> list[dict]:
 	field_map = _provider_filter_map(provider)
 	if not field_map:
 		return []
-	labels = _filter_labels(provider)
-	options = []
+	meta = frappe.get_meta("Ecommerce Item")
+	found = []
 	for key, fields in field_map.items():
 		fieldname = (fields or {}).get("Ecommerce Item")
-		if not fieldname or not frappe.get_meta("Ecommerce Item").has_field(fieldname):
+		if not fieldname or not meta.has_field(fieldname):
 			continue
-		values = sorted(
-			{
-				value
-				for value in frappe.get_all(
-					"Ecommerce Item",
-					filters={"integration": integ, fieldname: ("is", "set")},
-					pluck=fieldname,
-				)
-				if value
-			}
+		values = frappe.get_all(
+			"Ecommerce Item",
+			filters={"integration": integ, fieldname: ("is", "set")},
+			pluck=fieldname,
+			distinct=True,
+			order_by=f"{fieldname} asc",
 		)
 		if values:
-			options.append({"key": key, "label": labels.get(key) or key, "options": [(v, v) for v in values]})
-	return options
+			found.append((key, values))
+	if not found:
+		return []
+	labels = _filter_labels(provider)
+	return [
+		{"key": key, "label": labels.get(key) or key, "options": [(v, v) for v in values]}
+		for key, values in found
+	]
 
 
 def _summary_tile_filters(
 	registry: Registry, integration: str | None, filters: str | None
 ) -> dict[str, str] | None:
-	"""Extra filters the stat tiles honour: keys the scope's order filters declare.
-
-	Only meaningful with one integration selected; the combined view never
-	shares a filter key across connectors, so filters drop to None there.
-	"""
+	"""Page filters the stat tiles may apply: only keys in the connector's filter field map."""
 	parsed = _parse_filters(filters)
 	if not parsed or not integration:
 		return None
-	problems: list[str] = []
-	options = _common_filter_options(_provider_order_filters(registry, integration, problems), [integration])
-	keys = {option["key"] for option in options}
+	keys = _provider_filter_map(registry.get(integration)).keys()
 	clean = {key: value for key, value in parsed.items() if key in keys}
 	return clean or None
 

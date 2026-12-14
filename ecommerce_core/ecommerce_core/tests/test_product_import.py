@@ -23,12 +23,12 @@ def _stub_provider(integration="Stub", label="Stub", adapter=None):
 class TestFilteredPagination(IntegrationTestCase):
 	"""Filtered product listing must page through every match."""
 
-	def test_envelope_keeps_positive_skip_without_adapter_cursor(self):
+	def test_envelope_keeps_resume_point_without_adapter_cursor(self):
 		"""A cursor-less adapter must not end pagination while matches remain."""
-		token = import_api._encode_envelope(None, 7)
+		token = import_api._encode_envelope(None, "P7")
 		self.assertIsNotNone(token)
-		self.assertEqual(import_api._decode_envelope(token), (None, 7))
-		self.assertIsNone(import_api._encode_envelope(None, 0))
+		self.assertEqual(import_api._decode_envelope(token), (None, "P7"))
+		self.assertIsNone(import_api._encode_envelope(None))
 
 	def test_first_provider_page_with_more_matches_than_limit(self):
 		"""Filtering on the first page of a cursor-less adapter must offer a next page."""
@@ -57,6 +57,34 @@ class TestFilteredPagination(IntegrationTestCase):
 		self.assertEqual([p["id"] for p in second["products"]], [str(i) for i in range(10, 20)])
 		self.assertEqual([p["id"] for p in third["products"]], [str(i) for i in range(20, 30)])
 		self.assertIsNone(third["next_cursor"])
+
+	def test_products_synced_between_pages_do_not_shift_the_next_page(self):
+		"""Products synced between pages must not be skipped."""
+		provider = _stub_provider("stub")
+		page = {"total": 35, "products": [{"id": str(i)} for i in range(35)], "next_cursor": None}
+		synced: set[str] = set()
+
+		def attach(integ, products, *_args, **_kw):
+			return [dict(p, sync_state="synced" if p["id"] in synced else "unsynced") for p in products]
+
+		with (
+			patch.object(import_api.status, "attach_sync_status", side_effect=attach),
+			patch.object(import_api, "_fetch_provider_page", return_value=page),
+		):
+			first = import_api._filtered_provider_page(provider, 20, None, None, "unsynced")
+			synced.update(p["id"] for p in first["products"])
+			second = import_api._filtered_provider_page(provider, 20, first["next_cursor"], None, "unsynced")
+
+		self.assertEqual([p["id"] for p in first["products"]], [str(i) for i in range(20)])
+		self.assertEqual([p["id"] for p in second["products"]], [str(i) for i in range(20, 35)])
+		self.assertIsNone(second["next_cursor"])
+
+	def test_missing_resume_product_repeats_rather_than_skips(self):
+		"""A missing resume product restarts the page."""
+		self.assertEqual(
+			import_api._products_after([{"id": "1"}, {"id": "2"}], "9"), [{"id": "1"}, {"id": "2"}]
+		)
+		self.assertEqual(import_api._products_after([{"id": 1}, {"id": 2}], "1"), [{"id": 2}])
 
 
 class TestLockOwnership(IntegrationTestCase):
