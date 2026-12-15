@@ -11,6 +11,9 @@ DUMMY_TAX_CATEGORY = "Ecommerce Integrations - Ignore"
 # Internal per-tax-row carrier for {item_code: [rate, amount]}.
 ITEM_WISE_TAX_KEY = "_item_wise_tax"
 
+# India Compliance GST treatments of an Item Tax Template that charge no tax
+ZERO_TAX_GST_TREATMENTS = ("Nil-Rated", "Exempted", "Non-GST")
+
 
 def get_dummy_tax_category() -> str:
 	"""Get a dummy tax category used for ignoring tax templates.
@@ -59,6 +62,9 @@ def set_item_wise_tax_details(doc):
 	if rows:
 		doc._item_wise_tax_details = rows
 		doc.flags.ecommerce_item_wise_tax = True
+		# A [0, 0] row carries no tax, so the item still counts as untaxed.
+		taxed = {row.item.item_code for row in rows if row.rate or row.amount}
+		set_nil_rated_for_untaxed_items(doc, taxed)
 
 
 def _get_conversion_rate(doc) -> float:
@@ -107,6 +113,66 @@ def refresh_item_wise_taxable_amounts(doc, method=None):
 			continue
 		multiplier = -1 if row.tax.get("add_deduct_tax") == "Deduct" else 1
 		row.taxable_amount = flt(row.item.base_net_amount) * multiplier
+
+
+def set_nil_rated_for_untaxed_items(doc, taxed_item_codes):
+	"""In a mixed order, give items with no GST a zero-tax template; else India Compliance treats them as Taxable and blocks the order.
+
+	The Item master's own zero-tax template (Nil-Rated, Exempted or Non-GST) comes first, so
+	the line lands in the right GST report; the company's Nil-Rated template is the fallback.
+	"""
+
+	if not frappe.get_meta("Item Tax Template").has_field("gst_treatment"):
+		return
+
+	untaxed = [
+		item
+		for item in doc.get("items")
+		if item.item_code not in taxed_item_codes and not item.item_tax_template
+	]
+	if not untaxed:
+		return
+
+	company = doc.get("company")
+	item_templates = _get_zero_tax_item_templates({item.item_code for item in untaxed}, company)
+	nil_rated = frappe.db.get_value(
+		"Item Tax Template",
+		{"company": company, "gst_treatment": "Nil-Rated", "disabled": 0},
+		"name",
+		order_by="creation asc",
+	)
+
+	for item in untaxed:
+		template = item_templates.get(item.item_code) or nil_rated
+		if template:
+			item.item_tax_template = template
+
+
+def _get_zero_tax_item_templates(item_codes, company) -> dict:
+	"""{item_code: the first zero-tax template of the company in the Item master's Taxes table}"""
+
+	zero_tax_templates = set(
+		frappe.get_all(
+			"Item Tax Template",
+			filters={"company": company, "disabled": 0, "gst_treatment": ["in", ZERO_TAX_GST_TREATMENTS]},
+			pluck="name",
+		)
+	)
+	if not zero_tax_templates:
+		return {}
+
+	item_taxes = frappe.get_all(
+		"Item Tax",
+		filters={"parenttype": "Item", "parent": ["in", list(item_codes)]},
+		fields=["parent", "item_tax_template"],
+		order_by="idx asc",
+	)
+
+	templates = {}
+	for row in item_taxes:
+		if row.item_tax_template in zero_tax_templates:
+			templates.setdefault(row.parent, row.item_tax_template)
+	return templates
 
 
 def _split_amount(amount, count, precision=2):
