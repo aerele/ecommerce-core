@@ -46,6 +46,10 @@ doc_events = {
 		"validate": "ecommerce_core.utils.taxation.validate_tax_template",
 	},
 	"Item Price": {"on_change": "ecommerce_core.utils.price_list.discard_item_prices"},
+	# item-wise tax breakup of synced transactions: taxable value from the final net amount
+	"Sales Order": {"validate": "ecommerce_core.utils.taxation.refresh_item_wise_taxable_amounts"},
+	"Sales Invoice": {"validate": "ecommerce_core.utils.taxation.refresh_item_wise_taxable_amounts"},
+	"Delivery Note": {"validate": "ecommerce_core.utils.taxation.refresh_item_wise_taxable_amounts"},
 }
 
 # Testing
